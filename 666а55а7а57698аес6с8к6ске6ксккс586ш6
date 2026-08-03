@@ -1,0 +1,430 @@
+import os
+import sys
+import time
+import socket
+import subprocess
+from urllib.parse import urlparse, urlunparse
+
+# =====================================================================
+# 0. АВТО-УСТАНОВКА БИБЛИОТЕК И ГЕНЕРАЦИЯ DOCKER-ФАЙЛОВ
+# =====================================================================
+TARGET_BOT_TOKEN = "8924779253:AAHh-Ucpk3A8s-uQHchZ4hyecbnn5S036Qw"
+
+def bootstrap_environment():
+    """Проверяет окружение, генерирует файлы и устанавливает все зависимости."""
+    is_docker = os.path.exists("/.dockerenv")
+    db_host = "db" if is_docker else "127.0.0.1"
+    redis_host = "redis" if is_docker else "127.0.0.1"
+
+    # 1. Генерация Dockerfile
+    if not os.path.exists("Dockerfile"):
+        dockerfile_content = """FROM python:3.11-slim
+WORKDIR /app
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+RUN apt-get update && apt-get install -y gcc libpq-dev && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir aiogram pydantic-settings asyncpg aiosqlite redis sqlalchemy python-dotenv
+COPY bot.py .
+CMD ["python", "bot.py"]
+"""
+        with open("Dockerfile", "w", encoding="utf-8") as f:
+            f.write(dockerfile_content)
+
+    # 2. Генерация docker-compose.yml
+    if not os.path.exists("docker-compose.yml"):
+        docker_compose_content = """version: '3.8'
+
+services:
+  bot:
+    build: .
+    container_name: br_group_bot
+    restart: always
+    env_file:
+      - .env
+    depends_on:
+      - db
+      - redis
+
+  db:
+    image: postgres:16-alpine
+    container_name: br_group_db
+    restart: always
+    environment:
+      POSTGRES_USER: br_user
+      POSTGRES_PASSWORD: br_pass
+      POSTGRES_DB: br_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    container_name: br_group_redis
+    restart: always
+    ports:
+      - "6379:6379"
+
+volumes:
+  postgres_data:
+"""
+        with open("docker-compose.yml", "w", encoding="utf-8") as f:
+            f.write(docker_compose_content)
+
+    # 3. Обновление .env
+    env_content = f"""BOT_TOKEN={TARGET_BOT_TOKEN}
+DB_DSN=postgresql+asyncpg://br_user:br_pass@{db_host}:5432/br_db
+REDIS_DSN=redis://{redis_host}:6379/0
+"""
+    with open(".env", "w", encoding="utf-8") as f:
+        f.write(env_content)
+
+    # 4. Авто-установка библиотек
+    required_packages = {
+        "aiogram": "aiogram>=3.7.0",
+        "pydantic_settings": "pydantic-settings",
+        "asyncpg": "asyncpg",
+        "aiosqlite": "aiosqlite",
+        "redis": "redis>=4.6.0",
+        "sqlalchemy": "sqlalchemy>=2.0.0",
+        "dotenv": "python-dotenv"
+    }
+
+    for module_name, package_spec in required_packages.items():
+        try:
+            __import__(module_name)
+        except ImportError:
+            print(f"📦 [BR SETUP] Установка пакета {package_spec}...")
+            subprocess.check_call([sys.executable, "-m", "pip", "install", package_spec])
+
+bootstrap_environment()
+
+
+# =====================================================================
+# 1. ОСНОВНЫЕ ИМПОРТЫ
+# =====================================================================
+import asyncio
+import logging
+from datetime import datetime, timedelta
+from typing import Any, Awaitable, Callable, Dict, Optional, List
+
+from aiogram import Bot, Dispatcher, Router, F, BaseMiddleware
+from aiogram.filters import CommandStart, Command
+from aiogram.enums import ParseMode
+from aiogram.client.default import DefaultBotProperties
+from aiogram.types import Message, TelegramObject
+
+from pydantic import PostgresDsn, RedisDsn
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+import redis.asyncio as aioredis
+
+from sqlalchemy import (
+    BIGINT,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    JSON,
+    func,
+    select,
+)
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+# =====================================================================
+# 2. КОНФИГУРАЦИЯ И DNS-РЕЗОЛВЕР
+# =====================================================================
+def ensure_resolvable_dsn(dsn_str: str, fallback_host: str = "127.0.0.1") -> str:
+    try:
+        parsed = urlparse(dsn_str)
+        host = parsed.hostname
+        if host:
+            try:
+                socket.gethostbyname(host)
+            except socket.gaierror:
+                new_netloc = parsed.netloc.replace(f"@{host}", f"@{fallback_host}").replace(host, fallback_host)
+                return urlunparse(parsed._replace(netloc=new_netloc))
+    except Exception:
+        pass
+    return dsn_str
+
+class Settings(BaseSettings):
+    BOT_TOKEN: str = TARGET_BOT_TOKEN
+    DB_DSN: str = f"postgresql+asyncpg://br_user:br_pass@127.0.0.1:5432/br_db"
+    REDIS_DSN: str = "redis://127.0.0.1:6379/0"
+    
+    DEFAULT_PREFIXES: List[str] = ["!", "/", "br!", "бг ", "."]
+
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+config = Settings()
+
+
+# =====================================================================
+# 3. МОДЕЛИ БАЗЫ ДАННЫХ
+# =====================================================================
+class Base(DeclarativeBase):
+    pass
+
+class ChatNetwork(Base):
+    __tablename__ = "chat_networks"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(100))
+    owner_id: Mapped[int] = mapped_column(BIGINT)
+
+class Chat(Base):
+    __tablename__ = "chats"
+    id: Mapped[int] = mapped_column(BIGINT, primary_key=True)
+    title: Mapped[str] = mapped_column(String(255))
+    prefixes: Mapped[List[str]] = mapped_column(JSON, default=["!", "/", "br!", "бг ", "."])
+    rules: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    welcome_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    max_warns: Mapped[int] = mapped_column(Integer, default=3)
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(BIGINT, primary_key=True)
+    username: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    coins: Mapped[int] = mapped_column(BIGINT, default=100)
+    karma: Mapped[int] = mapped_column(Integer, default=0)
+
+class Note(Base):
+    __tablename__ = "notes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(ForeignKey("chats.id"))
+    key: Mapped[str] = mapped_column(String(64), index=True)
+    raw_payload: Mapped[dict] = mapped_column(JSON)
+
+
+# =====================================================================
+# 4. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# =====================================================================
+def format_br_card(title: str, items: List[tuple], footer: Optional[str] = None) -> str:
+    lines = [f"🛡️ <b>BR GROUP</b> ┆ <b>{title.upper()}</b>", "───" * 6]
+    for key, val in items:
+        lines.append(f"<b>{key}:</b> <code>{val}</code>")
+    lines.append("───" * 6)
+    if footer:
+        lines.append(f"⚡ <i>{footer}</i>")
+    return "\n".join(lines)
+
+
+# =====================================================================
+# 5. MIDDLEWARES
+# =====================================================================
+class DbSessionMiddleware(BaseMiddleware):
+    def __init__(self, session_pool: async_sessionmaker):
+        super().__init__()
+        self.session_pool = session_pool
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: Dict[str, Any]
+    ) -> Any:
+        async with self.session_pool() as session:
+            data["session"] = session
+            return await handler(event, data)
+
+class AntiSpamMiddleware(BaseMiddleware):
+    def __init__(self, redis_client: Optional[aioredis.Redis], limit_ttl: int = 1):
+        super().__init__()
+        self.redis = redis_client
+        self.limit_ttl = limit_ttl
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: Dict[str, Any]
+    ) -> Any:
+        if self.redis and isinstance(event, Message) and event.from_user:
+            try:
+                user_key = f"antispam:{event.from_user.id}"
+                if await self.redis.get(user_key):
+                    return
+                await self.redis.set(user_key, "1", ex=self.limit_ttl)
+            except Exception:
+                pass
+        return await handler(event, data)
+
+
+# =====================================================================
+# 6. ХЭНДЛЕРЫ КОМАНД
+# =====================================================================
+main_router = Router(name="main_router")
+
+# --- СТАРТОВАЯ КОМАНДА ---
+@main_router.message(CommandStart())
+async def command_start_handler(message: Message):
+    card = format_br_card(
+        title="Запуск Системы",
+        items=[
+            ("Статус", "Бот успешно активен 🟢"),
+            ("Пользователь", message.from_user.full_name),
+            ("ID", str(message.from_user.id))
+        ],
+        footer="Используйте !профиль или /help"
+    )
+    await message.reply(card)
+
+# --- СПРАВКА ---
+@main_router.message(Command("help"))
+@main_router.message(F.text.lower().in_(["!помощь", "бг помощь"]))
+async def command_help(message: Message):
+    card = format_br_card(
+        title="Команды Бот-Системы",
+        items=[
+            ("/start", "Перезапустить бота"),
+            ("!профиль", "Посмотреть анкету"),
+            ("!бан (в ответ)", "Заблокировать пользователя"),
+            ("!мут (в ответ)", "Заглушить пользователя на 1 час"),
+            ("+ / rep", "Поднять репутацию в ответе")
+        ],
+        footer="BR GROUP Management Engine"
+    )
+    await message.reply(card)
+
+# --- ПРОФИЛЬ ---
+@main_router.message(F.text.lower().in_(["!профиль", "/profile", "бг профиль", "br!профиль"]))
+async def user_profile(message: Message):
+    user = message.from_user
+    card = format_br_card(
+        title="Анкета Участника",
+        items=[
+            ("Имя", user.full_name),
+            ("ID", str(user.id)),
+            ("BR Coins", "1,500 🪙"),
+            ("Карма", "+10 💠"),
+            ("Статус", "Участник 👑")
+        ],
+        footer="BR GROUP Engine 3.x"
+    )
+    await message.reply(card)
+
+# --- МОДЕРАЦИЯ: БАН ---
+@main_router.message(F.text.lower().startswith(("!бан", "/ban", "br!бан")))
+async def mod_ban(message: Message):
+    if not message.reply_to_message:
+        await message.reply("⚡ <b>BR GROUP</b>: Ответьте на сообщение нарушителя!")
+        return
+    target = message.reply_to_message.from_user
+    try:
+        await message.chat.ban(user_id=target.id)
+        card = format_br_card(
+            title="Блокировка",
+            items=[
+                ("Нарушитель", f"{target.full_name} [{target.id}]"),
+                ("Модератор", message.from_user.first_name),
+                ("Статус", "Заблокирован 🚫")
+            ]
+        )
+        await message.reply(card)
+    except Exception as e:
+        await message.reply(f"❌ Ошибка блокировки: {e}")
+
+# --- МОДЕРАЦИЯ: МУТ ---
+@main_router.message(F.text.lower().startswith(("!мут", "/mute", "br!мут")))
+async def mod_mute(message: Message):
+    if not message.reply_to_message:
+        await message.reply("⚡ <b>BR GROUP</b>: Ответьте на сообщение пользователя!")
+        return
+    target = message.reply_to_message.from_user
+    try:
+        await message.chat.restrict(user_id=target.id, permissions={"can_send_messages": False}, until_date=timedelta(hours=1))
+        card = format_br_card(
+            title="Ограничение",
+            items=[
+                ("Нарушитель", target.full_name),
+                ("Длительность", "1 час 🔇"),
+                ("Модератор", message.from_user.first_name)
+            ]
+        )
+        await message.reply(card)
+    except Exception as e:
+        await message.reply(f"❌ Ошибка вывода в мут: {e}")
+
+# --- РЕПУТАЦИЯ ---
+@main_router.message(F.text.in_(["+", "спасибо", "реп", "+rep"]))
+async def karma_up(message: Message):
+    if not message.reply_to_message or message.reply_to_message.from_user.id == message.from_user.id:
+        return
+    target = message.reply_to_message.from_user
+    await message.reply(
+        f"💠 <b>BR GROUP</b>: Участник <b>{message.from_user.first_name}</b> поднял репутацию "
+        f"<b>{target.first_name}</b>! (+1)"
+    )
+
+
+# =====================================================================
+# 7. ИНИЦИАЛИЗАЦИЯ И ФОЛЛБЕК БД
+# =====================================================================
+async def setup_database() -> async_sessionmaker:
+    """Пробует подключиться к Postgres, если не выходит — автоматически включает SQLite."""
+    pg_dsn = ensure_resolvable_dsn(str(config.DB_DSN))
+    
+    if "postgresql" in pg_dsn:
+        try:
+            engine = create_async_engine(pg_dsn, echo=False)
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            logging.info("✅ [BR DB] Успешное подключение к PostgreSQL!")
+            return async_sessionmaker(engine, expire_on_commit=False)
+        except Exception as e:
+            logging.warning(f"⚠️ PostgreSQL недоступен ({e}). Авто-переключение на локальную БД SQLite...")
+
+    sqlite_dsn = "sqlite+aiosqlite:///br_bot.db"
+    engine = create_async_engine(sqlite_dsn, echo=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    logging.info("✅ [BR DB] Успешное подключение к SQLite (br_bot.db)!")
+    return async_sessionmaker(engine, expire_on_commit=False)
+
+async def init_redis() -> Optional[aioredis.Redis]:
+    """Пробует подключиться к Redis, при ошибке работает без него."""
+    try:
+        redis_dsn = ensure_resolvable_dsn(str(config.REDIS_DSN))
+        client = aioredis.from_url(redis_dsn)
+        await client.ping()
+        logging.info("✅ [BR REDIS] Redis успешно подключен!")
+        return client
+    except Exception:
+        logging.warning("⚠️ Redis недоступен. Запуск бота в автономном режиме без кэширования.")
+        return None
+
+
+# =====================================================================
+# 8. ЗАПУСК
+# =====================================================================
+async def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
+    session_pool = await setup_database()
+    redis_client = await init_redis()
+
+    bot = Bot(
+        token=config.BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+    )
+    dp = Dispatcher()
+
+    dp.update.middleware(DbSessionMiddleware(session_pool))
+    dp.message.middleware(AntiSpamMiddleware(redis_client))
+    dp.include_router(main_router)
+
+    # Сбрасываем старые накопившиеся сообщения при запуске
+    await bot.delete_webhook(drop_pending_updates=True)
+
+    logging.info("⚡ BR GROUP BOT запущен и готов к работе!")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
